@@ -66,6 +66,8 @@ class VideoPlayer(QWidget):
         
         # 时间控制 - 按照demo项目方式
         self.last_update_time = 0.0
+        self.playback_start_time = 0.0
+        self.playback_start_frame = 0
         
         # 播放定时器 - 改为快速循环检查
         self.update_timer = QTimer()
@@ -81,6 +83,7 @@ class VideoPlayer(QWidget):
         self.playback_speed = self.settings.value(
             "playback_speed", 1.0, type=float
         )
+        self.playback_fps = self.settings.value("playback_fps", 0, type=int)
         
         self.init_ui()
         
@@ -201,6 +204,19 @@ class VideoPlayer(QWidget):
         self.speed_combo.currentIndexChanged.connect(
             self.on_playback_speed_changed
         )
+
+        fps_label = QLabel("FPS:")
+        fps_label.setFont(QFont("Arial", 9))
+        self.fps_spinbox = QSpinBox()
+        self.fps_spinbox.setRange(0, 120)
+        self.fps_spinbox.setSpecialValueText("原始")
+        self.fps_spinbox.setValue(self.playback_fps)
+        self.fps_spinbox.setFixedWidth(72)
+        self.fps_spinbox.setToolTip(
+            "设置源视频时间轴上的采样帧率；实际显示间隔会随倍速变化；"
+            "原始表示按源视频帧率采样"
+        )
+        self.fps_spinbox.valueChanged.connect(self.on_playback_fps_changed)
         
         # 初始化时更新工具提示
         self.update_step_tooltips()
@@ -220,6 +236,8 @@ class VideoPlayer(QWidget):
         right_controls_layout.addWidget(self.step_spinbox)
         right_controls_layout.addWidget(speed_label)
         right_controls_layout.addWidget(self.speed_combo)
+        right_controls_layout.addWidget(fps_label)
+        right_controls_layout.addWidget(self.fps_spinbox)
         controls_layout_row.addWidget(
             right_controls, 0, 2, Qt.AlignmentFlag.AlignRight
         )
@@ -279,9 +297,11 @@ class VideoPlayer(QWidget):
     
     def get_view_interval(self):
         """
-        获取当前倍速下的显示间隔时间（秒）
+        获取采样显示间隔时间（秒）
         """
-        return 1.0 / (self.fps * self.playback_speed)
+        sample_fps = self.playback_fps or self.fps
+        display_fps = sample_fps * self.playback_speed
+        return 1.0 / display_fps
     
     def update_playback(self):
         """
@@ -290,56 +310,21 @@ class VideoPlayer(QWidget):
         if not self.is_playing or not self.video_capture:
             return
         
-        cur_t = time.time()
+        cur_t = time.monotonic()
         
-        # 检查是否需要显示下一帧 - 按照demo项目逻辑
-        if cur_t - self.last_update_time >= self.get_view_interval():
-            # 直接读取下一帧
-            ret, frame = self.video_capture.read()
-            if ret:
-                # 显示帧
-                try:
-                    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    h, w, ch = rgb_frame.shape
-                    bytes_per_line = ch * w
-                    
-                    # 创建QImage
-                    qt_image = QImage(rgb_frame.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
-                    
-                    # 转换为QPixmap并显示
-                    pixmap = QPixmap.fromImage(qt_image)
-                    self.video_frame.set_source_pixmap(pixmap)
-                    
-                    # 更新状态
-                    self.current_frame += 1
-                    self.current_time = self.current_frame / self.fps
-                    
-                    # 更新进度条
-                    if not self.slider_pressed:
-                        progress = int((self.current_frame / max(1, self.total_frames - 1)) * 1000)
-                        self.progress_slider.setValue(progress)
-                    
-                    # 更新时间显示
-                    self.update_time_display()
-                    
-                    # 发射位置改变信号
-                    self.position_changed.emit(self.current_time)
-                    
-                    # 更新上次显示时间 - 关键！
-                    self.last_update_time = cur_t
-                    
-                    # 调试信息
-                    if self.current_frame % 30 == 0:
-                        interval = self.get_view_interval()
-                        actual_interval = cur_t - self.last_update_time if hasattr(self, 'prev_time') else interval
-                        print(f"播放帧 {self.current_frame}, 预期间隔: {interval:.3f}s, 实际间隔: {actual_interval:.3f}s")
-                        self.prev_time = cur_t
-                    
-                except Exception as e:
-                    print(f"显示帧错误: {e}")
-            else:
-                # 播放结束
-                print("播放结束")
+        if cur_t - self.last_update_time < self.get_view_interval():
+            return
+
+        elapsed = cur_t - self.playback_start_time
+        target_frame = self.playback_start_frame + int(
+            elapsed * self.fps * self.playback_speed
+        )
+        target_frame = min(target_frame, self.total_frames - 1)
+        self.last_update_time = cur_t
+
+        if target_frame > self.current_frame:
+            self.seek_to_frame(target_frame)
+            if target_frame >= self.total_frames - 1:
                 self.pause()
     
     def toggle_play(self):
@@ -362,7 +347,7 @@ class VideoPlayer(QWidget):
         self.play_button.setText("暂停")
         
         # 重置时间 - 按照demo项目方式
-        self.last_update_time = time.time()
+        self.reset_playback_clock()
         
         print(f"开始播放，FPS={self.fps}, 预期间隔={self.get_view_interval():.3f}s")
     
@@ -485,6 +470,20 @@ class VideoPlayer(QWidget):
     def on_playback_speed_changed(self, index):
         self.playback_speed = self.speed_combo.itemData(index)
         self.settings.setValue("playback_speed", self.playback_speed)
+        if self.is_playing:
+            self.reset_playback_clock()
+
+    def on_playback_fps_changed(self, value):
+        self.playback_fps = value
+        self.settings.setValue("playback_fps", value)
+        if self.is_playing:
+            self.reset_playback_clock()
+
+    def reset_playback_clock(self):
+        now = time.monotonic()
+        self.last_update_time = now
+        self.playback_start_time = now
+        self.playback_start_frame = self.current_frame
     
     def update_step_tooltips(self):
         """
@@ -499,6 +498,7 @@ class VideoPlayer(QWidget):
         """
         self.settings.setValue("frame_step", self.frame_step)
         self.settings.setValue("playback_speed", self.playback_speed)
+        self.settings.setValue("playback_fps", self.playback_fps)
     
     def on_slider_pressed(self):
         """
@@ -514,7 +514,15 @@ class VideoPlayer(QWidget):
         滑块被释放
         """
         self.slider_pressed = False
-        if hasattr(self, 'was_playing') and self.was_playing:
+        if self.video_capture and self.total_frames > 0:
+            frame_number = int(
+                (self.progress_slider.value() / 1000.0) * (self.total_frames - 1)
+            )
+            self.seek_to_frame(frame_number)
+
+        was_playing = getattr(self, "was_playing", False)
+        self.was_playing = False
+        if was_playing:
             self.play()
     
     def on_slider_changed(self, value):
